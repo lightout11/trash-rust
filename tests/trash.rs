@@ -1,6 +1,7 @@
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::Path;
+use std::process::{Command, Stdio};
 
 use tempfile::TempDir;
 use trash_rust::{Error, Problem, Trash, TrashDir, TrashInfo, TrashKind};
@@ -224,4 +225,101 @@ fn reads_info_files_written_by_others() {
             .iter()
             .any(|p| matches!(p, Problem::MissingFile { .. }))
     );
+}
+
+/// `trash list`, run on the trash that `setup` made in `tmp`.
+fn list_command(tmp: &TempDir) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_trash"));
+    command
+        .arg("list")
+        .env("XDG_DATA_HOME", tmp.path().join("data"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+#[test]
+fn list_stops_quietly_when_the_reader_closes_the_pipe() {
+    let (tmp, trash) = setup();
+    let home = trash.home();
+    home.create().unwrap();
+    // Well over the 64 KiB a pipe holds, so the write is sure to fail.
+    let long = "x".repeat(200);
+    for i in 0..1000 {
+        fs::write(home.files_dir().join(i.to_string()), "").unwrap();
+        fs::write(
+            home.info_dir().join(format!("{i}.trashinfo")),
+            format!("[Trash Info]\nPath=/{long}/{i}\nDeletionDate=2020-01-02T03:04:05\n"),
+        )
+        .unwrap();
+    }
+
+    let mut child = list_command(&tmp).spawn().unwrap();
+    drop(child.stdout.take());
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{}: {stderr}", output.status);
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    assert!(!stderr.contains("Broken pipe"), "{stderr}");
+}
+
+#[test]
+fn refuses_stored_paths_with_parent_components() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path();
+    for kind in [TrashKind::Home, TrashKind::UserTopdir] {
+        let dir = TrashDir::new(base.join(format!("{kind:?}")), base, kind);
+        dir.create().unwrap();
+        let add = |name: &str, path: &str| {
+            fs::write(dir.files_dir().join(name), "").unwrap();
+            fs::write(
+                dir.info_dir().join(format!("{name}.trashinfo")),
+                format!("[Trash Info]\nPath={path}\n"),
+            )
+            .unwrap();
+        };
+        let bad = ["../a", "a/../../b", "a/..", "/a/../b", "%2E%2E/a", "..%2Fa"];
+        for (i, path) in bad.iter().enumerate() {
+            add(&format!("bad{i}"), path);
+        }
+        // Dots inside a name are not a ".." directory.
+        add("good", "docs/..a..b..");
+
+        let listing = dir.list().unwrap();
+        let paths: Vec<_> = listing.items.iter().map(|i| &i.original_path).collect();
+        assert_eq!(paths, [&base.join("docs/..a..b..")]);
+        assert_eq!(listing.problems.len(), bad.len());
+        for problem in &listing.problems {
+            assert!(
+                matches!(problem, Problem::InvalidInfo { reason, .. } if reason.contains("..")),
+                "{problem:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn list_escapes_control_characters() {
+    let (tmp, trash) = setup();
+    let file = tmp.path().join("work/a\nb\r\u{1b}[31mré\u{9b}d\u{2028}");
+    fs::write(&file, "").unwrap();
+    trash.put(&file).unwrap();
+    // Names in warnings are printed by `list` too.
+    fs::write(trash.home().files_dir().join("or\nphan\u{1b}[2J"), "").unwrap();
+
+    let output = list_command(&tmp).output().unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stdout.contains(r"/a\nb\r\u{1b}[31mré\u{9b}d\u{2028}"),
+        "{stdout:?}"
+    );
+    assert!(stderr.contains(r"/or\nphan\u{1b}[2J"), "{stderr:?}");
+    for text in [stdout, stderr] {
+        assert!(
+            !text.chars().any(|c| c.is_control() && c != '\n'),
+            "{text:?}"
+        );
+    }
 }

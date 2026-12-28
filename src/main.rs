@@ -1,5 +1,6 @@
 use std::env;
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -84,14 +85,28 @@ fn list(trash: &Trash) -> bool {
     let mut listing = trash.list();
     report(&listing.problems);
     listing.items.sort_by_key(|a| a.deletion_date);
-    for item in &listing.items {
+    match print_items(&listing.items) {
+        Ok(()) => true,
+        // The reader, such as `head`, has all it wants.
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => true,
+        Err(e) => {
+            eprintln!("trash: cannot write the list: {e}");
+            false
+        }
+    }
+}
+
+fn print_items(items: &[TrashedItem]) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    for item in items {
         let date = item.deletion_date.map_or_else(
             || "????-??-?? ??:??:??".to_owned(),
             |d| d.format("%Y-%m-%d %H:%M:%S").to_string(),
         );
-        println!("{date}  {}", item.original_path.display());
+        let path = printable(&item.original_path.to_string_lossy());
+        writeln!(out, "{date}  {path}")?;
     }
-    true
+    out.flush()
 }
 
 fn restore(trash: &Trash, path: &Path) -> bool {
@@ -190,9 +205,26 @@ fn matching<'a>(listing: &'a Listing, target: &'a Path) -> impl Iterator<Item = 
 }
 
 fn report(problems: &[Problem]) {
+    let mut err = io::stderr().lock();
     for problem in problems {
-        eprintln!("trash: warning: {problem}");
+        // Unlike `eprintln!`, do not panic if stderr is closed, as it can be
+        // in `trash list 2>&1 | head`.
+        let _ = writeln!(err, "trash: warning: {}", printable(&problem.to_string()));
     }
+}
+
+/// `text` with line breaks and other control characters escaped, so that a
+/// file name cannot fake extra lines or send commands to the terminal.
+fn printable(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// The absolute form of a path that may no longer exist, matching how

@@ -7,7 +7,7 @@ use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use chrono::{Local, NaiveDateTime, Timelike};
 
@@ -100,13 +100,21 @@ impl TrashDir {
         }
     }
 
-    /// Resolves a stored `Path=` value to an absolute path.
-    fn resolve(&self, stored: &Path) -> PathBuf {
-        if stored.is_absolute() {
+    /// Resolves a stored `Path=` value to an absolute path. The specification
+    /// forbids `..` directories in it, so a path with one is refused: it could
+    /// restore the item outside the directory it seems to belong to.
+    fn resolve(&self, stored: &Path) -> Result<PathBuf, String> {
+        if stored.components().any(|c| c == Component::ParentDir) {
+            return Err(format!(
+                "the Path key has a \"..\" directory: {}",
+                stored.display()
+            ));
+        }
+        Ok(if stored.is_absolute() {
             stored.to_path_buf()
         } else {
             self.base.join(stored)
-        }
+        })
     }
 
     /// Moves `path` into this trash directory. `path` must be absolute and on
@@ -198,8 +206,10 @@ impl TrashDir {
                     named.insert(name.clone());
 
                     let info_path = entry.path();
-                    let info = match read_info(&info_path) {
-                        Ok(info) => info,
+                    let resolved = read_info(&info_path)
+                        .and_then(|info| Ok((self.resolve(&info.path)?, info.deletion_date)));
+                    let (original_path, deletion_date) = match resolved {
+                        Ok(resolved) => resolved,
                         Err(reason) => {
                             listing.problems.push(Problem::InvalidInfo {
                                 info: info_path,
@@ -208,7 +218,6 @@ impl TrashDir {
                             continue;
                         }
                     };
-                    let original_path = self.resolve(&info.path);
                     if fs::symlink_metadata(self.files_dir().join(&name)).is_err() {
                         listing.problems.push(Problem::MissingFile {
                             info: info_path,
@@ -220,7 +229,7 @@ impl TrashDir {
                         trash: self.clone(),
                         name,
                         original_path,
-                        deletion_date: info.deletion_date,
+                        deletion_date,
                     });
                 }
             }
